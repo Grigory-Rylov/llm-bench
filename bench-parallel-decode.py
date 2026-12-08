@@ -48,6 +48,12 @@ def get_model(url):
         return json.load(r)["data"][0]["id"]
 
 
+def normalize_url(u):
+    """http://host:port или host:port — схема по умолчанию http; слэш с хвоста снять."""
+    u = u.strip().rstrip("/")
+    return u if u.startswith(("http://", "https://")) else "http://" + u
+
+
 SOLO_BASE = 200  # solo-слоты живут отдельно от parallel-слотов, см. --chunk-offset
 
 
@@ -249,7 +255,8 @@ def validate_chunks(chunks_dir, depth, slots, url, profile_hint):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default=os.environ.get("URL", "http://localhost:8082"))
+    ap.add_argument("-u", "--url", default=os.environ.get("URL", "http://localhost:8082"),
+                    help="эндпоинт движка: http://host:port или host:port (схема http); env URL")
     ap.add_argument("--model", default=None, help="по умолчанию из /v1/models")
     ap.add_argument("--concurrency", type=int, default=2, help="потоков одновременно")
     ap.add_argument("--runs", type=int, default=3, help="прогонов на каждую конфигурацию")
@@ -269,8 +276,9 @@ def main():
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--verbose", action="store_true", help="добавить comp в строки")
     args = ap.parse_args()
+    args.url = normalize_url(args.url)
 
-    # чанки проверяем ДО движка и до первого запроса:缺失 = отказ стартовать
+    # чанки проверяем ДО движка и до первого запроса: нет чанка = отказ стартовать
     chunks_dir = os.path.join(args.data_dir, "chunks")
     par_slots = [parallel_slot(args.chunk_offset, run, args.concurrency, p)
                  for run in range(args.runs) for p in range(args.concurrency)]
