@@ -2,18 +2,23 @@
 """Параллельный декод-бенчмарк для Maya (Strata GLM) на :8082.
 
 N одновременных стриминговых запросов, метрики на поток и агрегат:
-  ttft, decode tok/s (client и engine), MTP accept, суммарный tok/s
-и сравнение с одиночным прогоном (--solo) — чтобы видеть, даёт ли
+  ttft, decode tok/s (client и engine), MTP accept, aggregate tok/s
+  (сквозная пропускная способность по часам) и фактическую одновременность
+  потоков (перекрытие decode-окон).
+и сравнение с одиночным прогоном (--solo; solo-k и par-k чередуются, чтобы
+фоновая нагрузка влияла на обе стороны равно) — чтобы видеть, даёт ли
 --parallel реальный прирост агрегата и сколько теряет каждый поток.
 
-Промпты: реальный текст из realdata/chunks (как у bench-real-prefill),
-иначе — солевой филлер. У каждого потока свой чанк/соль, чтобы кэш
-не обслуживал второй запрос текстом первого.
+Промпты — только реальные чанки <data-dir>/chunks/<chunk-depth>-<slot>.txt
+(как у bench-real-prefill), у каждого потока свой слот. Филлера нет: на общем
+теле все потоки получают один текст, кэш strata матчит тело (соль его не бьёт)
+и такие потоки меряются не на том. Не хватает слота — скрипт громко падает до
+первого запроса и пишет, чем достроить.
 
 Примеры:
   ./bench-parallel-decode.py --concurrency 2 --runs 3
   ./bench-parallel-decode.py --solo --runs 2          # базовая линия 1 поток
-  ./bench-parallel-decode.py --concurrency 2 --depth 20000
+  ./bench-parallel-decode.py --concurrency 2 --chunk-depth 40000
   ./bench-parallel-decode.py --concurrency 2 --verbose
 """
 import argparse
@@ -43,59 +48,38 @@ def get_model(url):
         return json.load(r)["data"][0]["id"]
 
 
-MISSING_CHUNKS = set()
 SOLO_BASE = 200  # solo-слоты живут отдельно от parallel-слотов, см. --chunk-offset
 
 
-def chunk_names(depth, idx, solo_run=None):
-    """Имена чанков, в которых стоит искать слот idx.
-
-    - `<depth>-<idx>.txt` — числовые слоты: их строит make-chunks.py, их
-      столько, сколько нужно слотов (prepare на глубину даёт только 6);
-    - `<depth>-d<run+1>.txt` — выделенные decode-чанки prepare, ровно для
-      solo-базы: их текст больше никем не занят;
-    - `<depth>-a.txt` … — буквенные чанки prepare (обратная совместимость).
-    """
-    letters = "abcdefghijklmnopqrstuvwxyz"
-    names = [f"{depth}-{idx}.txt"]
-    if solo_run is not None:
-        names.append(f"{depth}-d{solo_run + 1}.txt")
-    names.append(f"{depth}-{letters[idx % 26]}.txt")
-    return names
+def parallel_slot(offset, run, concurrency, p):
+    """Слот чанка потока p прогона run (нумерация с 0)."""
+    return offset + run * concurrency + p
 
 
-def load_chunk(data_dir, depth, idx, solo_run=None):
+def solo_slot(offset, run):
+    """Слот чанка соло-прогона run; отдельный диапазон от parallel-слотов."""
+    return offset + SOLO_BASE + run
+
+
+def chunk_path(chunks_dir, depth, idx):
+    return os.path.join(chunks_dir, f"{depth}-{idx}.txt")
+
+
+def load_chunk(chunks_dir, depth, idx):
     """Чанк для слота idx: отдельный файл на слот, чтобы тексты не пересекались.
 
-    Пропуск — loud. Филлер на части потоков сравнивать с остальными нельзя:
-    все они получают ОДНО И ТО ЖЕ тело (salt в префиксе контекст-кэш strata не
-    бьёт), и эти потоки меряются не на том тексте, что остальные.
+    Файл обязан существовать — это проверено validate_chunks до прогона;
+    здесь падение только если его успели удалить в ходе прогона.
     """
-    if not data_dir:
-        return None
-    for name in chunk_names(depth, idx, solo_run):
-        path = os.path.join(data_dir, "chunks", name)
-        if os.path.exists(path):
-            return open(path, encoding="utf-8").read()
-    if (depth, idx) not in MISSING_CHUNKS:
-        MISSING_CHUNKS.add((depth, idx))
-        print(f"WARN: слот {idx} на глубине {depth} не найден (пробовал "
-              f"{', '.join(chunk_names(depth, idx, solo_run))}) — этот поток "
-              f"поедет на филлер и с остальными не сравним. Дострой чанки: "
-              f"./make-chunks.py --depth {depth} --ranges 0-N; либо зови "
-              f"--chunk-depth с глубиной, которую готовил prepare.",
-              file=sys.stderr)
-    return None
+    path = chunk_path(chunks_dir, depth, idx)
+    if not os.path.exists(path):
+        sys.exit(f"чанк {path} пропал во время прогона — прерываю, иначе "
+                 f"поток поедет на филлере и цифры станут несопоставимыми")
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
-def filler(depth):
-    line = ("filler text for the parallel decode benchmark, plain on purpose. ")
-    return line * (depth // len(line) + 1)
-
-
-def build_prompt(text, depth, decode_tokens):
-    if text is None:
-        text = filler(depth)
+def build_prompt(text, decode_tokens):
     return (f"[bench {salt()}] Read the following text, then CONTINUE it in the "
             f"same style and voice, picking up exactly where it stops. Write at "
             f"least {int(decode_tokens * 1.5)} words. Do not stop early, do not "
@@ -207,15 +191,59 @@ def run_batch(url, model, prompts, max_tokens, timeout, label, verbose):
         else:
             print(f"  {label}-{i+1}  decode={dps:6.1f}{tag} tok/s  "
                   f"ttft={m['ttft']*1000:7.0f}ms{acc}{short}")
-    dps_agg = [m["engine_dps"] for m in ok if m["engine_dps"]] or \
-              [m["client_dps"] for m in ok]
+    # фактическая одновременность декода: сумма decode-окон (wall-ttft) /
+    # wall самого медленного потока. 1.0 = потоки декодировались по очереди
+    # (каждый в своём окне видел полную скорость — очередь сидит в ttft);
+    # N = полностью перекрыты. Сумма per-stream скоростей этого не заменяет:
+    # она равна N×solo и при очереди, и при настоящем параллелизме.
+    ovl = sum(m["wall"] - m["ttft"] for m in ok) / agg_wall if agg_wall > 0 else 0.0
     accs = [m["acc_pct"] for m in ok if m["acc_pct"] is not None]
-    print(f"  [{label}] aggregate={agg:6.1f} tok/s  "
-          f"(сумма потоков={sum(dps_agg):6.1f})  "
-          f"ttft max={max(m['ttft'] for m in ok)*1000:.0f}ms")
+    parts = [f"  [{label}] aggregate={agg:6.1f} tok/s"]
+    if len(ok) > 1:
+        t = f"одновременность={ovl:4.1f}/{len(ok)}"
+        if ovl < 0.5 * len(ok) + 0.1:
+            t += "  ⚠ потоки по очереди — параллелизма нет"
+        parts.append(t)
+    parts.append(f"ttft max={max(m['ttft'] for m in ok)*1000:.0f}ms")
+    print("  ".join(parts))
     if accs:
         print(f"  [{label}] MTP accept  mean={s.mean(accs):5.1f}%")
-    return {"agg": agg, "sum": sum(dps_agg), "results": ok}, agg_wall
+    return {"agg": agg, "ovl": ovl, "results": ok}, agg_wall
+
+
+def _range_str(a, b):
+    return f"{a}" if a == b else f"{a}-{b}"
+
+
+def validate_chunks(chunks_dir, depth, slots, url, profile_hint):
+    """Громко падать, если хоть одного чанка нет — до первого запроса.
+
+    Молчаливых фоллбеков (филлер, буквенные чанки prepare) больше нет:
+    кэш strata матчит тело запроса, соль его не сбрасывает, поэтому
+    переиспользованный/общий текст у потоков даёт завышенные и
+    несопоставимые цифры.
+    """
+    if not os.path.isdir(chunks_dir):
+        sys.exit(f"НЕТ ЧАНКОВ: каталог {chunks_dir} не найден.\n"
+                 f"Как исправить — собрать чанки профиля (токены считает\n"
+                 f"токенизатор движка, кэш движка после сборки сбросится сам):\n"
+                 f"  URL={url} ./make-chunks.py --depth {depth} --ranges {profile_hint}\n"
+                 f"либо передать --data-dir с уже готовым realdata/chunks.")
+    missing = sorted(idx for idx in slots
+                     if not os.path.exists(chunk_path(chunks_dir, depth, idx)))
+    if not missing:
+        return
+    sys.exit(f"НЕТ ЧАНКОВ: в {chunks_dir} (глубина {depth}) отсутствуют "
+             f"слоты: {', '.join(map(str, missing))}\n"
+             f"Филлер убран намеренно: на общем теле все потоки получают один\n"
+             f"текст, кэш strata его солью не сбрасывается — потоки мерялись бы\n"
+             f"не на том.\n"
+             f"Как исправить — достроить слоты:\n"
+             f"  URL={url} ./make-chunks.py --depth {depth} "
+             f"--ranges {','.join(map(str, missing))}\n"
+             f"(весь профиль разом: --ranges {profile_hint})\n"
+             f"либо мерить на уже готовой глубине: --chunk-depth <depth>,\n"
+             f"и/или сменить базу слотов: --chunk-offset <n>.")
 
 
 def main():
@@ -225,15 +253,15 @@ def main():
     ap.add_argument("--model", default=None, help="по умолчанию из /v1/models")
     ap.add_argument("--concurrency", type=int, default=2, help="потоков одновременно")
     ap.add_argument("--runs", type=int, default=3, help="прогонов на каждую конфигурацию")
-    ap.add_argument("--depth", type=int, default=4000,
-                    help="размер промпта в словах-заполнителях (или глубина чанка)")
     ap.add_argument("--max-tokens", type=int, default=128, help="цель декода")
     ap.add_argument("--data-dir", default=os.path.join(ROOT, "realdata"),
-                    help="папка с realdata/chunks (пусто = филлер)")
-    ap.add_argument("--chunk-depth", type=int, default=None,
-                    help="глубина чанков реального текста (по умолчанию = --depth)")
+                    help="папка с realdata/chunks")
+    ap.add_argument("--chunk-depth", type=int, default=4000,
+                    help="глубина чанков: файлы <chunk-depth>-<slot>.txt")
     ap.add_argument("--solo", action="store_true",
-                    help="сначала базовая линия: 1 поток, те же прогоны")
+                    help="базовая линия: 1 поток; прогоны чередуются с "
+                         "parallel (solo-k и par-k рядом), чтобы фоновая "
+                         "нагрузка влияла на обе стороны равно")
     ap.add_argument("--chunk-offset", type=int, default=0,
                     help="смещение слотов чанков: разные прогоны скрипта не должны "
                          "переиспользовать текст (соль кэш strata не бьёт). "
@@ -242,16 +270,27 @@ def main():
     ap.add_argument("--verbose", action="store_true", help="добавить comp в строки")
     args = ap.parse_args()
 
+    # чанки проверяем ДО движка и до первого запроса:缺失 = отказ стартовать
+    chunks_dir = os.path.join(args.data_dir, "chunks")
+    par_slots = [parallel_slot(args.chunk_offset, run, args.concurrency, p)
+                 for run in range(args.runs) for p in range(args.concurrency)]
+    solo_slots = [solo_slot(args.chunk_offset, run) for run in range(args.runs)] \
+        if args.solo else []
+    hint = _range_str(args.chunk_offset,
+                      args.chunk_offset + args.runs * args.concurrency - 1)
+    if args.solo:
+        hint += "," + _range_str(args.chunk_offset + SOLO_BASE,
+                                 args.chunk_offset + SOLO_BASE + args.runs - 1)
+    validate_chunks(chunks_dir, args.chunk_depth, par_slots + solo_slots,
+                    args.url, hint)
+
     model = args.model or get_model(args.url)
-    data_dir = args.data_dir if os.path.isdir(
-        os.path.join(args.data_dir, "chunks")) else None
-    chunk_depth = args.chunk_depth or args.depth
 
     print(f"model   {model}")
     print(f"url     {args.url}")
+    print(f"чанки   {chunks_dir}  глубина {args.chunk_depth}")
     print(f"потоков {args.concurrency}  прогонов {args.runs}  "
-          f"max_tokens={args.max_tokens}  "
-          f"промпт={'реальные чанки ' + str(chunk_depth) if data_dir else 'филлер ' + str(args.depth)}")
+          f"max_tokens={args.max_tokens}")
 
     # прогрев: один маленький запрос, чтобы движок и сети проснулись
     try:
@@ -260,55 +299,62 @@ def main():
     except Exception as e:
         print(f"WARN: warmup failed: {e}")
 
-    solo_base = None
+    solo_all = []
+    par_all, par_ovl = [], []
     if args.solo:
-        print(f"\n=== solo (1 поток, {args.runs} прогонов) ===")
-        solo_all = []
-        for run in range(args.runs):
+        print(f"\n=== solo x1 / parallel x{args.concurrency} "
+              f"({args.runs} чередующихся прогонов) ===")
+    else:
+        print(f"\n=== parallel x{args.concurrency} ({args.runs} прогонов) ===")
+    for run in range(args.runs):
+        if args.solo:
             # solo живёт в отдельном диапазоне слотов: иначе его текст
             # совпал бы с текстом потока 0..runs-1 первого parallel-прогона
-            text = load_chunk(data_dir, chunk_depth,
-                              args.chunk_offset + SOLO_BASE + run,
-                              solo_run=run) if data_dir else None
-            prompt = build_prompt(text, args.depth, args.max_tokens)
+            text = load_chunk(chunks_dir, args.chunk_depth,
+                              solo_slot(args.chunk_offset, run))
+            prompt = build_prompt(text, args.max_tokens)
             r, _ = run_batch(args.url, model, [prompt], args.max_tokens,
                              args.timeout, f"solo-{run+1}", args.verbose)
             if r:
                 solo_all.append(r["agg"])
-        if solo_all:
-            solo_base = s.mean(solo_all)
-            print(f"\n  solo baseline: aggregate mean={solo_base:.1f} tok/s "
-                  f"(n={len(solo_all)})")
-
-    print(f"\n=== parallel x{args.concurrency} ({args.runs} прогонов) ===")
-    par_all, par_sums = [], []
-    for run in range(args.runs):
         prompts = []
         for p in range(args.concurrency):
-            # у каждого потока свой чанк: файлы -a -b -c... не пересекаются
-            text = load_chunk(data_dir, chunk_depth,
-                              args.chunk_offset + run * args.concurrency + p) if data_dir else None
-            prompts.append(build_prompt(text, args.depth, args.max_tokens))
+            # у каждого потока свой слот: тексты не пересекаются
+            text = load_chunk(chunks_dir, args.chunk_depth,
+                              parallel_slot(args.chunk_offset, run,
+                                            args.concurrency, p))
+            prompts.append(build_prompt(text, args.max_tokens))
         r, _ = run_batch(args.url, model, prompts, args.max_tokens,
                          args.timeout, f"par-{run+1}", args.verbose)
         if r:
             par_all.append(r["agg"])
-            par_sums.append(r["sum"])
+            par_ovl.append(r["ovl"])
     if not par_all:
         sys.exit("нет успешных прогонов")
 
+    solo_base = s.mean(solo_all) if solo_all else None
     print(f"\n=== summary [parallel x{args.concurrency}] (n={len(par_all)}) ===")
-    print(f"  aggregate     mean={s.mean(par_all):8.1f} tok/s"
-          + (f"  min={min(par_all):.1f}  max={max(par_all):.1f}" if len(par_all) > 1 else ""))
+    if solo_all:
+        print(f"  solo baseline   mean={solo_base:8.1f} tok/s  "
+              f"(n={len(solo_all)})")
+    agg = [f"mean={s.mean(par_all):7.1f}", f"median={s.median(par_all):7.1f} tok/s"]
+    if len(par_all) > 1:
+        agg += [f"min={min(par_all):.1f}", f"max={max(par_all):.1f}"]
+    print("  aggregate     " + "  ".join(agg))
+    if args.concurrency > 1 and par_ovl:
+        m_ovl = s.mean(par_ovl)
+        line = (f"  одновременность  mean={m_ovl:5.2f}  "
+                f"median={s.median(par_ovl):5.2f} из {args.concurrency}")
+        if m_ovl < 0.5 * args.concurrency + 0.1:
+            line += ("  ⚠ параллелизма почти нет — потоки декодировались по "
+                     "очереди; честная цифра — aggregate")
+        print(line)
     if solo_base:
         gain = s.mean(par_all) / solo_base
         print(f"  vs solo       {solo_base:.1f} -> {s.mean(par_all):.1f} tok/s  "
               f"x{gain:.2f} ({(gain-1)*100:+.0f}%)")
         print(f"  на поток      {s.mean(par_all)/args.concurrency:.1f} tok/s "
               f"(одиночный давал {solo_base:.1f})")
-    if par_sums:
-        print(f"  сумма потоков mean={s.mean(par_sums):8.1f} tok/s "
-              f"(aggregate ниже — потоки ждут друг друга на сплите)")
 
 
 if __name__ == "__main__":
