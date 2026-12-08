@@ -127,8 +127,9 @@ decode tok/s (клиент и движок), MTP accept, aggregate tok/s (скв
 ./bench-parallel-decode.py --concurrency 2 --verbose --chunk-depth 40000 # + completion-метрики
 ```
 
-Флаги: `--url`, `--model`, `--concurrency`, `--runs`, `--max-tokens`,
-`--data-dir`, `--chunk-depth` (глубина файлов чанков, по умолчанию 4000),
+Флаги: `-u/--url` (эндпоинт движка, дублируется env `URL`), `--model`,
+`--concurrency`, `--runs`, `--max-tokens`, `--data-dir`,
+`--chunk-depth` (глубина файлов чанков, по умолчанию 4000),
 `--chunk-offset` (см. ниже), `--solo`, `--timeout`, `--verbose`.
 
 ### Сколько нужно чанков
@@ -152,10 +153,12 @@ decode tok/s (клиент и движок), MTP accept, aggregate tok/s (скв
   несопоставимую таблицу: на повторённой фразе MTP принимает драфты в полтора-два
   раза жаднее, и декод выглядит вдвое быстрее реального текста.
 
-Хост/порт движка — `--url` (или env `URL`), по умолчанию `http://localhost:8082`:
+Хост/порт движка — `-u/--url` или env `URL` (схема не обязательна: `host:port`
+считается как `http://host:port`), по умолчанию `http://localhost:8082`:
 
 ```bash
-./bench-parallel-decode.py --url http://192.168.1.50:8085 --concurrency 2
+./bench-parallel-decode.py -u http://192.168.1.50:8085 --concurrency 2
+./bench-parallel-decode.py -u 192.168.1.50:8085 --concurrency 2   # схема не обязательна
 URL=http://localhost:8085 ./bench-parallel-decode.py --concurrency 2
 ```
 
