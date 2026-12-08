@@ -115,27 +115,30 @@ DEPTHS=40000 CLIENT=1 QUIET=0 ./bench-real-prefill.sh
 ## bench-parallel-decode.py
 
 N одновременных стриминговых запросов; метрики на поток и агрегат: TTFT,
-decode tok/s (клиент и движок), MTP accept, суммарный tok/s. Промпты — реальные
-чанки (`realdata/chunks`), у потока свой чанк и соль.
+decode tok/s (клиент и движок), MTP accept, aggregate tok/s (сквозная
+пропускная способность по часам), фактическая одновременность потоков
+(перекрытие decode-окон). Промпты — реальные чанки (`realdata/chunks`),
+у потока свой слот и соль.
 
 ```bash
-./bench-parallel-decode.py --solo --runs 2 --chunk-depth 40000           # база: 1 поток
+./bench-parallel-decode.py --solo --runs 2 --chunk-depth 40000           # база: 1 поток, чередуется с parallel
 ./bench-parallel-decode.py --concurrency 2 --runs 3 --chunk-depth 40000  # 2 потока
 ./bench-parallel-decode.py --concurrency 4 --chunk-depth 40000 --max-tokens 256
 ./bench-parallel-decode.py --concurrency 2 --verbose --chunk-depth 40000 # + completion-метрики
 ```
 
-Флаги: `--url`, `--model`, `--concurrency`, `--runs`, `--depth` (токенов в
-промпт, работает только на филлере — чанк подаётся целиком), `--max-tokens`,
-`--data-dir`, `--chunk-depth` (из какой глубины брать чанки), `--chunk-offset`
-(см. ниже), `--solo`, `--timeout`, `--verbose`.
+Флаги: `--url`, `--model`, `--concurrency`, `--runs`, `--max-tokens`,
+`--data-dir`, `--chunk-depth` (глубина файлов чанков, по умолчанию 4000),
+`--chunk-offset` (см. ниже), `--solo`, `--timeout`, `--verbose`.
 
 ### Сколько нужно чанков
 
-Нужно `--runs` × `--concurrency` непересекающихся чанков (плюс `--runs` на
-соло-базу — она берёт выделенные decode-чанки `-d1…`, а если их нет, то свои
-числовые слоты). prepare на глубину даёт шесть: `-a -b -c -d1 -d2 -d3`, чего
-хватает на `--concurrency 2 --runs 3`, но не больше. Дальше — `make-chunks.py`.
+Нужно `--runs` × `--concurrency` непересекающихся числовых слотов
+(`<chunk-depth>-<slot>.txt`) плюс ещё `--runs` на соло-базу (слоты
+`offset+200…`). Все строит `make-chunks.py` — буквенные чанки prepare
+(`-a -b -c -d1 -d2 -d3`) в этот бенч не ходят. Нет хоть одного слота —
+бенч отказывается стартовать до первого запроса и печатает точную команду
+`make-chunks.py`.
 
 Непересекаются не зря: контекст-кэш strata матчит **тело** запроса, соль в
 префиксе его не бьёт. Повторно поданный чанк обслуживается из кэша, и этот
@@ -144,8 +147,8 @@ decode tok/s (клиент и движок), MTP accept, суммарный tok/
 * слоты solo и parallel разведены (`--chunk-offset` задаёт базу для всего
   прогона, solo живёт в своём диапазоне) — иначе текст соло-базы совпадал бы с
   текстом потоков 0..runs-1 первого parallel-прогона;
-* не хватает чанка — бенч громко пишет в stderr и говорит, что достроить. Молча
-  сесть на филлер на двух потоках из восьми значит получить красивую, но
+* не хватает чанка — бенч громко падает и говорит, что достроить. Сесть на
+  общее тело на двух потоках из восьми значит получить красивую, но
   несопоставимую таблицу: на повторённой фразе MTP принимает драфты в полтора-два
   раза жаднее, и декод выглядит вдвое быстрее реального текста.
 
@@ -157,7 +160,13 @@ URL=http://localhost:8085 ./bench-parallel-decode.py --concurrency 2
 ```
 
 Смысл: `--parallel` у движка даёт прирост агрегата, но каждый поток платит
-долей; сравнение соло vs N показывает реальную выгоду многопоточки.
+долей; сравнение соло vs N показывает реальную выгоду многопоточки. С `--solo`
+прогоны чередуются (solo-k и par-k рядом), поэтому фоновая нагрузка на движке
+(другие агенты, соседние сессии) влияет на обе стороны примерно равно; в
+summary есть median, устойчивый к разовым выбросам. Если движок обслуживает
+потоки по очереди (настоящего параллелизма нет), строка «одновременность»
+покажет ~1.0 из N и предупреждение: честная цифра в этом случае — aggregate,
+а не сумма per-stream скоростей (та равна solo×N).
 
 ## make-chunks.py
 
@@ -170,10 +179,12 @@ URL=http://localhost:8085 ./bench-parallel-decode.py --concurrency 2
 ```bash
 # 12 слотов под --concurrency 4 --runs 3, плюс соло-базе в своём диапазоне
 URL=http://localhost:8082 ./make-chunks.py --depth 40000 --ranges 0-11,200-202
-./bench-parallel-decode.py --concurrency 4 --runs 3 --depth 40000 --chunk-offset 0
+./bench-parallel-decode.py --concurrency 4 --runs 3 --chunk-depth 40000 --chunk-offset 0
 # второй запуск того же профиля — в другой диапазон, иначе второй прогон
-# попадёт в кэш первого
-./bench-parallel-decode.py --concurrency 4 --runs 3 --depth 40000 --chunk-offset 1000
+# попадёт в кэш первого; диапазон надо сначала собрать, иначе бенч
+# откажется стартовать
+URL=http://localhost:8082 ./make-chunks.py --depth 40000 --ranges 1000-1011,1200-1202
+./bench-parallel-decode.py --concurrency 4 --runs 3 --chunk-depth 40000 --chunk-offset 1000
 ```
 
 После сборки вытесняет собранные тексты из контекст-кэша движка (сборка
